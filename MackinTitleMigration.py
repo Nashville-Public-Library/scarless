@@ -63,7 +63,9 @@ class MackinTitleMigration:
         self.ctx = ssl.create_default_context()
         self.session_cookie = ""
         
-        os.makedirs(self.data_dir, exist_ok=True)
+        self.run_timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        self.output_dir = os.path.join(self.data_dir, self.run_timestamp)
+        os.makedirs(self.output_dir, exist_ok=True)
 
     def log(self, msg: str):
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
@@ -682,20 +684,29 @@ class MackinTitleMigration:
         mode_label = "expired" if is_expired else "active"
         if not output_path:
             out_name = "mackin-overdriveTitleTransferRequestList-expired.xlsx" if is_expired else "mackin-overdriveTitleTransferRequestList.xlsx"
-            output_path = os.path.join(self.data_dir, out_name)
+            output_path = os.path.join(self.output_dir, out_name)
         if not special_output_path:
             spec_name = "mackin-overdriveTitleTransferRequestList-PenguinRandomHouse-Blackstone-expired.xlsx" if is_expired else "mackin-overdriveTitleTransferRequestList-PenguinRandomHouse-Blackstone.xlsx"
-            special_output_path = os.path.join(self.data_dir, spec_name)
+            special_output_path = os.path.join(self.output_dir, spec_name)
 
         self.log(f"Starting combining and transforming {mode_label} title and subscription reports...")
         
-        # Discover titles files in data directory
-        if is_expired:
-            title_files = [f for f in os.listdir(self.data_dir) if f.startswith("mackin-migration-titles-expired-") and f.endswith(".xlsx")]
-        else:
-            title_files = [f for f in os.listdir(self.data_dir) if f.startswith("mackin-migration-titles-") and not f.startswith("mackin-migration-titles-expired-") and f.endswith(".xlsx")]
+        # Discover titles files in output directory or data directory
+        search_dirs = [self.output_dir, self.data_dir]
+        title_files = []
+        found_dir = self.data_dir
+        for sdir in search_dirs:
+            if os.path.exists(sdir):
+                if is_expired:
+                    tfs = [f for f in os.listdir(sdir) if f.startswith("mackin-migration-titles-expired-") and f.endswith(".xlsx")]
+                else:
+                    tfs = [f for f in os.listdir(sdir) if f.startswith("mackin-migration-titles-") and not f.startswith("mackin-migration-titles-expired-") and f.endswith(".xlsx")]
+                if tfs:
+                    title_files = tfs
+                    found_dir = sdir
+                    break
         
-        self.log(f"Found {len(title_files)} {mode_label} school title files to combine.")
+        self.log(f"Found {len(title_files)} {mode_label} school title files to combine from {found_dir}.")
 
         target_headers = [
             'SCHOOL_CODE',
@@ -725,14 +736,20 @@ class MackinTitleMigration:
             if not m:
                 continue
             school_code = m.group(1)
-            titles_path = os.path.join(self.data_dir, tf)
+            titles_path = os.path.join(found_dir, tf)
             
             if is_expired:
-                subs_path = os.path.join(self.data_dir, f"mackin-migration-subscriptions-expired-{school_code}.xlsx")
+                subs_path = os.path.join(found_dir, f"mackin-migration-subscriptions-expired-{school_code}.xlsx")
                 if not os.path.exists(subs_path):
-                    subs_path = os.path.join(self.data_dir, f"mackin-migration-subscriptions-{school_code}.xlsx")
+                    subs_path = os.path.join(found_dir, f"mackin-migration-subscriptions-{school_code}.xlsx")
+                if not os.path.exists(subs_path) and found_dir != self.data_dir:
+                    subs_path = os.path.join(self.data_dir, f"mackin-migration-subscriptions-expired-{school_code}.xlsx")
+                    if not os.path.exists(subs_path):
+                        subs_path = os.path.join(self.data_dir, f"mackin-migration-subscriptions-{school_code}.xlsx")
             else:
-                subs_path = os.path.join(self.data_dir, f"mackin-migration-subscriptions-{school_code}.xlsx")
+                subs_path = os.path.join(found_dir, f"mackin-migration-subscriptions-{school_code}.xlsx")
+                if not os.path.exists(subs_path) and found_dir != self.data_dir:
+                    subs_path = os.path.join(self.data_dir, f"mackin-migration-subscriptions-{school_code}.xlsx")
 
             # Load subscription records for this school
             subs_by_isbn = {}
@@ -881,6 +898,9 @@ class MackinTitleMigration:
                             is_metered_time = False
 
                             metered_match = re.search(r'(\d+)/(\d+)\s*used', s_exp, re.I)
+                            of_match = re.search(r'(\d+)\s*of\s*(\d+)', s_exp, re.I)
+                            checkout_acc_match = re.search(r'(\d+)\s*checkout', acc_type, re.I)
+
                             if metered_match:
                                 is_metered_checkout = True
                                 used_cnt = int(metered_match.group(1))
@@ -889,15 +909,31 @@ class MackinTitleMigration:
                                 lending_model = f"Metered by Checkout: {base_cap}"
                                 checkouts_used = used_cnt
                                 checkouts_remaining = max(0, total_cnt - used_cnt)
+                            elif of_match:
+                                is_metered_checkout = True
+                                rem_cnt = int(of_match.group(1))
+                                total_cnt = int(of_match.group(2))
+                                used_cnt = max(0, total_cnt - rem_cnt)
+                                base_cap = total_cnt // s_cnt if s_cnt > 0 else total_cnt
+                                lending_model = f"Metered by Checkout: {base_cap}"
+                                checkouts_used = used_cnt
+                                checkouts_remaining = rem_cnt
+                            elif checkout_acc_match:
+                                is_metered_checkout = True
+                                base_cap = int(checkout_acc_match.group(1))
+                                total_cnt = base_cap * s_cnt
+                                lending_model = f"Metered by Checkout: {base_cap}"
+                                checkouts_used = 0
+                                checkouts_remaining = total_cnt
                             elif s_exp and any(c.isdigit() for c in s_exp) and ('/' in s_exp or '-' in s_exp):
                                 is_metered_time = True
                                 date_expiring = s_exp
-                                if "simultaneous" in lic_clean or "simultaneous" in acc_type.lower():
+                                if "simultaneous" in lic_clean or "simultaneous" in acc_type.lower() or "multi-user" in lic_clean:
                                     lending_model = "Simultaneous Use"
                                 else:
                                     lending_model = "Metered by Time: 12 months"
                                 units_transferring = s_cnt
-                            elif "simultaneous" in lic_clean or "simultaneous" in acc_type.lower():
+                            elif "simultaneous" in lic_clean or "simultaneous" in acc_type.lower() or "multi-user" in lic_clean:
                                 lending_model = "Simultaneous Use"
                                 units_transferring = s_cnt
                             elif "subscription" in acc_type.lower():
@@ -949,27 +985,19 @@ class MackinTitleMigration:
                         checkouts_remaining = 0
                         is_metered_checkout = False
 
-                        if "simultaneous" in lic_clean or "simultaneous" in acc_type.lower():
+                        checkout_acc_match = re.search(r'(\d+)\s*checkout', acc_type, re.I)
+                        if checkout_acc_match:
+                            is_metered_checkout = True
+                            base_cap = int(checkout_acc_match.group(1))
+                            lending_model = f"Metered by Checkout: {base_cap}"
+                            checkouts_used = 0
+                            checkouts_remaining = base_cap * title_copies
+                        elif "simultaneous" in lic_clean or "simultaneous" in acc_type.lower() or "multi-user" in lic_clean:
                             lending_model = "Simultaneous Use"
-                        elif "perpetual" in acc_type.lower() or "single" in lic_clean:
-                            lending_model = "One Copy/One User"
-                        elif "26 checkout" in acc_type.lower():
-                            is_metered_checkout = True
-                            lending_model = "Metered by Checkout: 26"
-                            checkouts_used = 0
-                            checkouts_remaining = 26 * title_copies
-                        elif "25 checkout" in acc_type.lower():
-                            is_metered_checkout = True
-                            lending_model = "Metered by Checkout: 25"
-                            checkouts_used = 0
-                            checkouts_remaining = 25 * title_copies
-                        elif "52 checkout" in acc_type.lower():
-                            is_metered_checkout = True
-                            lending_model = "Metered by Checkout: 52"
-                            checkouts_used = 0
-                            checkouts_remaining = 52 * title_copies
                         elif "subscription" in acc_type.lower():
                             lending_model = "Metered by Time: 12 months"
+                        elif "perpetual" in acc_type.lower() or "single" in lic_clean:
+                            lending_model = "One Copy/One User"
 
                         agg_key = (school_code, fmt, isbn_clean, lending_model)
                         if agg_key not in aggregated_records:
@@ -1080,10 +1108,14 @@ class MackinTitleMigration:
             self.log(f"Error: Failed to download district usage report for customer {cust_id}.")
             return None
 
-        # Save raw report to data directory
-        district_csv_path = os.path.join(self.data_dir, "mackin-migration-district-usage.csv")
+        # Save raw report to output directory and data directory
+        district_csv_path = os.path.join(self.output_dir, "mackin-migration-district-usage.csv")
         with open(district_csv_path, "wb") as f:
             f.write(raw_bytes)
+        fallback_path = os.path.join(self.data_dir, "mackin-migration-district-usage.csv")
+        if fallback_path != district_csv_path:
+            with open(fallback_path, "wb") as f:
+                f.write(raw_bytes)
         self.log(f"Saved district usage report ({len(raw_bytes)} bytes) to {district_csv_path}")
         return district_csv_path
 
@@ -1094,15 +1126,20 @@ class MackinTitleMigration:
                                   expired_special_output_path: Optional[str] = None) -> Tuple[str, str, str, str]:
         """Transforms district usage report to match OverDrive Title Transfer Request format (both active and expired)."""
         if not district_csv_path:
-            district_csv_path = os.path.join(self.data_dir, "mackin-migration-district-usage.csv")
+            candidate_output = os.path.join(self.output_dir, "mackin-migration-district-usage.csv")
+            candidate_data = os.path.join(self.data_dir, "mackin-migration-district-usage.csv")
+            if os.path.exists(candidate_output):
+                district_csv_path = candidate_output
+            else:
+                district_csv_path = candidate_data
         if not output_path:
-            output_path = os.path.join(self.data_dir, "mackin-overdriveTitleTransferRequestList-districtCopies.xlsx")
+            output_path = os.path.join(self.output_dir, "mackin-overdriveTitleTransferRequestList-districtCopies.xlsx")
         if not special_output_path:
-            special_output_path = os.path.join(self.data_dir, "mackin-overdriveTitleTransferRequestList-districtCopies-PenguinRandomHouse-Blackstone.xlsx")
+            special_output_path = os.path.join(self.output_dir, "mackin-overdriveTitleTransferRequestList-districtCopies-PenguinRandomHouse-Blackstone.xlsx")
         if not expired_output_path:
-            expired_output_path = os.path.join(self.data_dir, "mackin-overdriveTitleTransferRequestList-districtCopies-expired.xlsx")
+            expired_output_path = os.path.join(self.output_dir, "mackin-overdriveTitleTransferRequestList-districtCopies-expired.xlsx")
         if not expired_special_output_path:
-            expired_special_output_path = os.path.join(self.data_dir, "mackin-overdriveTitleTransferRequestList-districtCopies-PenguinRandomHouse-Blackstone-expired.xlsx")
+            expired_special_output_path = os.path.join(self.output_dir, "mackin-overdriveTitleTransferRequestList-districtCopies-PenguinRandomHouse-Blackstone-expired.xlsx")
 
         if not os.path.exists(district_csv_path):
             raise FileNotFoundError(f"District usage report not found at {district_csv_path}")
@@ -1192,25 +1229,43 @@ class MackinTitleMigration:
             if "audio" in res_type.lower():
                 fmt = "audiobook"
 
-            # Lending Model
+            # Lending Model & Checkouts / Units calculation
             lending_model = "One Copy/One User"
-            units_transferring = copies_avail if copies_avail else "1"
+            num_copies = int(copies_avail) if copies_avail.isdigit() and int(copies_avail) > 0 else 1
+            units_transferring = str(num_copies) if copies_avail.isdigit() else "1"
             date_expiring = ""
             checkouts_used = ""
             checkouts_remaining = ""
 
-            if "26 checkouts" in access_type.lower():
-                lending_model = "Metered by Checkout: 26"
+            metered_match = re.search(r'(\d+)/(\d+)\s*used', exp_date, re.I)
+            of_match = re.search(r'(\d+)\s*of\s*(\d+)', exp_date, re.I)
+            checkout_acc_match = re.search(r'(\d+)\s*checkout', access_type, re.I)
+
+            if of_match:
+                rem_cnt = int(of_match.group(1))
+                total_cnt = int(of_match.group(2))
+                used_cnt = max(0, total_cnt - rem_cnt)
+                base_cap = total_cnt // num_copies if num_copies > 0 else total_cnt
+                lending_model = f"Metered by Checkout: {base_cap}"
                 units_transferring = ""
-                used_cnt = int(checkouts) if checkouts.isdigit() else 0
-                rem_cnt = int(copies_avail) if copies_avail.isdigit() else 0
                 checkouts_used = str(used_cnt)
                 checkouts_remaining = str(rem_cnt)
-            elif "52 checkouts" in access_type.lower():
-                lending_model = "Metered by Checkout: 52"
+            elif metered_match:
+                used_cnt = int(metered_match.group(1))
+                total_cnt = int(metered_match.group(2))
+                rem_cnt = max(0, total_cnt - used_cnt)
+                base_cap = total_cnt // num_copies if num_copies > 0 else total_cnt
+                lending_model = f"Metered by Checkout: {base_cap}"
                 units_transferring = ""
+                checkouts_used = str(used_cnt)
+                checkouts_remaining = str(rem_cnt)
+            elif checkout_acc_match:
+                base_cap = int(checkout_acc_match.group(1))
+                total_cnt = base_cap * num_copies
                 used_cnt = int(checkouts) if checkouts.isdigit() else 0
-                rem_cnt = int(copies_avail) if copies_avail.isdigit() else 0
+                rem_cnt = max(0, total_cnt - used_cnt)
+                lending_model = f"Metered by Checkout: {base_cap}"
+                units_transferring = ""
                 checkouts_used = str(used_cnt)
                 checkouts_remaining = str(rem_cnt)
             elif "subscription" in access_type.lower():
@@ -1218,15 +1273,15 @@ class MackinTitleMigration:
                     lending_model = "Simultaneous Use"
                 else:
                     lending_model = "Metered by Time: 12 months"
-                units_transferring = copies_avail if copies_avail else "1"
+                units_transferring = str(num_copies)
                 date_expiring = exp_date
-            elif "simultaneous" in lic_type.lower() or "multi-user" in lic_type.lower():
+            elif "simultaneous" in lic_type.lower() or "multi-user" in lic_type.lower() or "simultaneous" in access_type.lower():
                 lending_model = "Simultaneous Use"
-                units_transferring = copies_avail if copies_avail else "1"
-                date_expiring = exp_date
+                units_transferring = str(num_copies) if copies_avail.isdigit() else "1"
+                date_expiring = exp_date if exp_date and ('/' in exp_date or '-' in exp_date) else ""
             elif "perpetual" in access_type.lower():
                 lending_model = "One Copy/One User"
-                units_transferring = copies_avail if copies_avail else "1"
+                units_transferring = str(num_copies) if copies_avail.isdigit() else "1"
 
             date_purchased = date_added
             school_code = "DISTRICT"
@@ -1374,10 +1429,12 @@ def main():
         )
 
     # Transform district report if district report exists or was requested
-    district_csv_path = os.path.join(args.data_dir, "mackin-migration-district-usage.csv")
+    district_csv_path = os.path.join(app.output_dir, "mackin-migration-district-usage.csv")
+    if not os.path.exists(district_csv_path):
+        district_csv_path = os.path.join(args.data_dir, "mackin-migration-district-usage.csv")
     if args.district or os.path.exists(district_csv_path):
         app.transform_district_report(
-            district_csv_path=district_csv_path,
+            district_csv_path=district_csv_path if os.path.exists(district_csv_path) else None,
             output_path=args.district_output,
             special_output_path=args.district_special_output,
             expired_output_path=args.district_output_expired,
