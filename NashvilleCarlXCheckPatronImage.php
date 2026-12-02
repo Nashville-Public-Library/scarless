@@ -1,11 +1,26 @@
 <?php
 
 //////////////////// COMPARE LOCAL PATRON IMAGES AGAINST CARLX ////////////////////
-// echo 'SYNTAX: $ sudo php NashvilleCarlXUpdatePatronImage.php --start=190000000 --type=both\n';
+// SYNTAX: php NashvilleCarlXCheckPatronImage.php --start=190000000 --type=both --mtime=2026-12-02 --mtime-operator='>='
+
+date_default_timezone_set('America/Chicago');
+$options = getopt("",["start:","type:","mtime:","mtime-operator:"]);
+$start = isset($options['start']) ? (int)$options['start'] : 0;
+$type = $options['type'] ?? 'both';
+$mtimeDate = $options['mtime'] ?? null;
+$mtimeOperator = $options['mtime-operator'] ?? null;
+
+if ($mtimeDate !== null || $mtimeOperator !== null || in_array('--mtime', $argv, true) || in_array('--mtime-operator', $argv, true)) {
+	if (!is_string($mtimeDate) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $mtimeDate, $dateParts)
+		|| !checkdate((int)$dateParts[2], (int)$dateParts[3], (int)$dateParts[1])
+		|| !in_array($mtimeOperator, ['<', '>', '=', '<=', '>='], true)) {
+		fwrite(STDERR, "Use --mtime=YYYY-MM-DD and --mtime-operator with one of <, >, =, <=, >=.\n");
+		exit(1);
+	}
+}
 
 require_once 'ic2carlx_put_carlx.php';
 
-date_default_timezone_set('America/Chicago');
 $startTime 				= microtime(true);
 $configArray            = parse_ini_file('../config.pwd.ini', true, INI_SCANNER_RAW);
 $patronApiWsdl          = $configArray['Catalog']['patronApiWsdl'];
@@ -37,10 +52,6 @@ function getImageDataFromResponse($response) {
 		return $imageData;
 	}
 }
-
-$options = getopt("",["start:","type:"]);
-$start = isset($options['start']) ? (int)$options['start'] : 0;
-$type = $options['type'] ?? 'both';
 
 $imageFiles = [];
 
@@ -85,6 +96,17 @@ foreach ($imageFiles as $fileInfo) {
 	$file = $fileInfo->getFilename();
 	$imageFilePath = $fileInfo->getPathname();
 	$mtime = $fileInfo->getMTime();
+	if ($mtimeDate !== null) {
+		$comparison = strcmp(date('Y-m-d', $mtime), $mtimeDate);
+		$matchesMtime = ($mtimeOperator === '<' && $comparison < 0)
+			|| ($mtimeOperator === '>' && $comparison > 0)
+			|| ($mtimeOperator === '=' && $comparison === 0)
+			|| ($mtimeOperator === '<=' && $comparison <= 0)
+			|| ($mtimeOperator === '>=' && $comparison >= 0);
+		if (!$matchesMtime) {
+			continue;
+		}
+	}
 	$matches = [];
 	if ($fileInfo->isFile() && preg_match('/^(190\d{6}|\d{6,7}).jpg$/i', $file, $matches) === 1) {
 		$imageBin = file_get_contents($imageFilePath);
