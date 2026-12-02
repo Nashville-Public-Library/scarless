@@ -1,7 +1,7 @@
 <?php
 
 //////////////////// COMPARE LOCAL PATRON IMAGES AGAINST CARLX ////////////////////
-// SYNTAX: php NashvilleCarlXCheckPatronImage.php --start=190000000 --type=both --mtime=2026-12-02 --mtime-operator='>='
+// SYNTAX: php NashvilleCarlXCheckPatronImage.php --start=190000000 --type=both --mtime='>=2026-12-02'
 
 date_default_timezone_set('America/Chicago');
 $options = getopt("",["start:","type:","mtime:","mtime-operator:"]);
@@ -10,13 +10,28 @@ $type = $options['type'] ?? 'both';
 $mtimeDate = $options['mtime'] ?? null;
 $mtimeOperator = $options['mtime-operator'] ?? null;
 
+// Preserve embedded equals signs that getopt may treat as separators.
+if ($mtimeDate === null || is_string($mtimeDate)) {
+	foreach ($argv as $argument) {
+		if (strpos($argument, '--mtime=') === 0) {
+			$mtimeDate = substr($argument, strlen('--mtime='));
+			break;
+		}
+	}
+}
+if ($mtimeOperator === null && in_array('--mtime-operator=', $argv, true)) {
+	$mtimeOperator = '';
+}
+
 if ($mtimeDate !== null || $mtimeOperator !== null || in_array('--mtime', $argv, true) || in_array('--mtime-operator', $argv, true)) {
-	if (!is_string($mtimeDate) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $mtimeDate, $dateParts)
-		|| !checkdate((int)$dateParts[2], (int)$dateParts[3], (int)$dateParts[1])
-		|| !in_array($mtimeOperator, ['<', '>', '=', '<=', '>='], true)) {
-		fwrite(STDERR, "Use --mtime=YYYY-MM-DD and --mtime-operator with one of <, >, =, <=, >=.\n");
+	if (!is_string($mtimeDate) || !preg_match('/^(<=|>=|<|>|=)?(\d{4})-(\d{2})-(\d{2})$/D', $mtimeDate, $dateParts)
+		|| !checkdate((int)$dateParts[3], (int)$dateParts[4], (int)$dateParts[2])
+		|| ($mtimeOperator !== null && (!in_array($mtimeOperator, ['<', '>', '=', '<=', '>='], true) || $dateParts[1] !== ''))) {
+		fwrite(STDERR, "Use --mtime='[<|>|=|<=|>=]YYYY-MM-DD' (default operator: =).\n");
 		exit(1);
 	}
+	$mtimeOperator = $mtimeOperator ?? ($dateParts[1] !== '' ? $dateParts[1] : '=');
+	$mtimeDate = $dateParts[2] . '-' . $dateParts[3] . '-' . $dateParts[4];
 }
 
 require_once 'ic2carlx_put_carlx.php';
