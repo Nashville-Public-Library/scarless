@@ -262,36 +262,20 @@ foreach ($all_rows as $patron) {
 }
 
 //////////////////// CREATE/UPDATE PATRON IMAGES ////////////////////
-// if they were modified today
-$iterator = new DirectoryIterator('../data/images/'. $staffSubDir . '/');
-$today = date_create('today')->format('U');
-//$today = date_create('2020-07-17')->format('U');
-foreach ($iterator as $fileinfo) {
-	$file = $fileinfo->getFilename();
-	$mtime = $fileinfo->getMTime();
-	$matches = [];
-	if ($fileinfo->isFile() && preg_match('/^(\d{6,7}).jpg$/', $file, $matches) === 1 && $mtime >= $today) {
-		$requestName					= 'updateImage';
-		$tag							= $matches[1] . ' : ' . $requestName;
-		$request						= new stdClass();
-		$request->Modifiers				= new stdClass();
-		$request->Modifiers->DebugMode	= $patronApiDebugMode;
-		$request->Modifiers->ReportMode	= $patronApiReportMode;
-		$request->SearchType			= 'Patron ID';
-		$request->SearchID				= $matches[1]; // Patron ID
-		$request->ImageType				= 'Profile'; // Patron Profile Picture vs. Signature
-		$imageFilePath 					= "../data/images/" . $staffSubDir . "/" . $file;
-		if (file_exists($imageFilePath)) {
-			$imageFileHandle 			= fopen($imageFilePath, "rb");
-			$request->ImageData			= fread($imageFileHandle, filesize($imageFilePath));
-			fclose($imageFileHandle);
-		} else {
-// TO DO: create IMAGE NOT AVAILABLE image
-		}
-		if (isset($request->ImageData)) {
-			$result = callAPI($patronApiWsdl, $requestName, $request, $tag, $client);
-		}
-	}
-}
-
+require_once 'ic2carlx_mnps_image_sync.php';
+syncPatronImages(
+	'../data/images/' . $staffSubDir,
+	'/^(\d{6,7})\.jpg$/D',
+	$patronApiWsdl,
+	$patronApiDebugMode,
+	$patronApiReportMode,
+	$client,
+	'callAPI',
+	'file_get_contents',
+	'../data/ic2carlx_mnps_staff.db',
+	array(
+		'syncType' => 'Staff',
+		'emailRecipients' => $configArray['Email Recipients']['NashvilleMNPS'] ?? null
+	)
+);
 ?>

@@ -389,35 +389,21 @@ foreach (getRecords('../data/ic2carlx_mnps_students_deleteGuarantorNotes.csv') a
 }
 
 //////////////////// CREATE/UPDATE PATRON IMAGES ////////////////////
-// if they were modified today
-$iterator = new DirectoryIterator('../data/images/' . $studentSubDir . '/');
-$today = date_create('today')->format('U');
-//$today = date_create('2020-08-10')->format('U');
+require_once 'ic2carlx_mnps_image_sync.php';
 $client = new SOAPClient($patronApiWsdl, array('connection_timeout' => 1, 'features' => SOAP_WAIT_ONE_WAY_CALLS, 'trace' => 1));
-foreach ($iterator as $fileinfo) {
-	$file = $fileinfo->getFilename();
-	$mtime = $fileinfo->getMTime();
-	if ($fileinfo->isFile() && preg_match('/^190\d{6}.jpg$/', $file) === 1 && $mtime >= $today) {
-		$requestName					= 'updateImage';
-		$tag							= substr($file,0,9) . ' : ' . $requestName;
-		$request						= new stdClass();
-		$request->Modifiers				= new stdClass();
-		$request->Modifiers->DebugMode	= $patronApiDebugMode;
-		$request->Modifiers->ReportMode	= $patronApiReportMode;
-		$request->SearchType			= 'Patron ID';
-		$request->SearchID				= substr($file,0,9); // Patron ID
-		$request->ImageType				= 'Profile'; // Patron Profile Picture vs. Signature
-		$imageFilePath 					= "../data/images/" . $studentSubDir . "/" . $file;
-		if (file_exists($imageFilePath)) {
-			$imageFileHandle 				= fopen($imageFilePath, "rb");
-			$request->ImageData				= fread($imageFileHandle, filesize($imageFilePath));
-			fclose($imageFileHandle);
-		} else {
-// TO DO: create IMAGE NOT AVAILABLE image
-		}
-		if (isset($request->ImageData)) {
-			$result = callAPI($patronApiWsdl, $requestName, $request, $tag, $client);
-		}
-	}
-}
+syncPatronImages(
+	'../data/images/' . $studentSubDir,
+	'/^(190\d{6})\.jpg$/D',
+	$patronApiWsdl,
+	$patronApiDebugMode,
+	$patronApiReportMode,
+	$client,
+	'callAPI',
+	'file_get_contents',
+	'../data/ic2carlx_mnps_students.db',
+	array(
+		'syncType' => 'Students',
+		'emailRecipients' => $configArray['Email Recipients']['NashvilleMNPS'] ?? null
+	)
+);
 ?>

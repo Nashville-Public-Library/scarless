@@ -131,5 +131,6 @@ function sendEmail($subject, $body, $recipients, $attachmentPath = null) {
 	} else {
 		echo "Failed to send email to: $to. The local mailer rejected the message.\n";
 	}
+	return $mailSent;
 }
 
