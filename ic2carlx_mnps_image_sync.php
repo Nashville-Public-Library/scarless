@@ -18,9 +18,14 @@ function openImageSyncDatabase($databasePath) {
 		success_sha256 TEXT,
 		attempt_mtime INTEGER,
 		attempted_at TEXT NOT NULL,
+		successful_upload_at INTEGER,
 		result TEXT NOT NULL CHECK (result IN (\'success\', \'fail\')),
 		error TEXT
 	)');
+	$columns = $database->query('PRAGMA table_info(image_sync)')->fetchAll(PDO::FETCH_ASSOC);
+	if (!in_array('successful_upload_at', array_column($columns, 'name'), true)) {
+		$database->exec('ALTER TABLE image_sync ADD COLUMN successful_upload_at INTEGER');
+	}
 	return $database;
 }
 
@@ -34,7 +39,7 @@ function imageSyncAttemptTime($dateTime = null) {
 	return $dateTime->format('Y-m-d H:i:sP');
 }
 
-function saveImageSyncResult(PDO $database, $patronId, $mtime, $size, $result, $error = null, $sha256 = null) {
+function saveImageSyncResult(PDO $database, $patronId, $mtime, $size, $result, $error = null, $sha256 = null, $uploaded = false) {
 	$database->beginTransaction();
 	try {
 		$lookup = $database->prepare('SELECT patron_id FROM image_sync WHERE patron_id = ?');
@@ -57,6 +62,10 @@ function saveImageSyncResult(PDO $database, $patronId, $mtime, $size, $result, $
 		} else {
 			$statement = $database->prepare('INSERT INTO image_sync (patron_id, attempt_mtime, attempted_at, result, error) VALUES (?, ?, ?, ?, ?)');
 			$statement->execute(array((string)$patronId, $mtime, $attemptedAt, 'fail', $error));
+		}
+		if ($uploaded) {
+			$statement = $database->prepare('UPDATE image_sync SET successful_upload_at = ? WHERE patron_id = ?');
+			$statement->execute(array(time(), (string)$patronId));
 		}
 		$database->commit();
 	} catch (Throwable $exception) {
@@ -83,13 +92,13 @@ function imageSyncVersionsMatch($left, $right) {
 		&& $left['size'] === $right['size'];
 }
 
-function commitImageSyncSuccess(PDO $database, $patronId, $path, $version, $sha256) {
+function commitImageSyncSuccess(PDO $database, $patronId, $path, $version, $sha256, $uploaded = false) {
 	$latestVersion = imageSyncFileVersion($path);
 	if (!imageSyncVersionsMatch($version, $latestVersion)) {
-		saveImageSyncResult($database, $patronId, $version['mtime'], $version['size'], 'fail', 'Local image changed during CARL processing.');
+		saveImageSyncResult($database, $patronId, $version['mtime'], $version['size'], 'fail', 'Local image changed during CARL processing.', null, $uploaded);
 		return false;
 	}
-	saveImageSyncResult($database, $patronId, $version['mtime'], $version['size'], 'success', null, $sha256);
+	saveImageSyncResult($database, $patronId, $version['mtime'], $version['size'], 'success', null, $sha256, $uploaded);
 	return true;
 }
 
@@ -193,7 +202,7 @@ function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode
 		return imageSyncFailure($database, $patronId, $version, 'CARL image upload failed.');
 	}
 
-	$success = commitImageSyncSuccess($database, $patronId, $imageFilePath, $readVersion, $imageHash);
+	$success = commitImageSyncSuccess($database, $patronId, $imageFilePath, $readVersion, $imageHash, true);
 	return array('success' => $success, 'uploaded' => $success, 'unchanged' => false, 'skipped' => false, 'error' => $success ? null : 'Local image changed during CARL processing.');
 }
 
@@ -208,7 +217,25 @@ function imageSyncOption($options, $key, $environmentName, $defaultValue) {
 	return $defaultValue;
 }
 
-function sendImageSyncFailureReport($failures, $syncType, $recipients, $emailSender) {
+function imageSyncSchoolYearStart($dateTime = null) {
+	$timezone = new DateTimeZone('America/Chicago');
+	$now = $dateTime instanceof DateTimeInterface ? DateTimeImmutable::createFromInterface($dateTime)->setTimezone($timezone) : new DateTimeImmutable('now', $timezone);
+	$year = (int)$now->format('Y') - ((int)$now->format('n') < 8 ? 1 : 0);
+	return new DateTimeImmutable($year . '-08-01 00:00:00', $timezone);
+}
+
+function imageSyncDatabaseSummary(PDO $database, $dateTime = null) {
+	$counts = array('success' => 0, 'fail' => 0);
+	foreach ($database->query('SELECT result, COUNT(*) AS total FROM image_sync GROUP BY result') as $row) {
+		$counts[$row['result']] = (int)$row['total'];
+	}
+	$start = imageSyncSchoolYearStart($dateTime);
+	$statement = $database->prepare('SELECT COUNT(*) FROM image_sync WHERE successful_upload_at >= ? AND successful_upload_at < ?');
+	$statement->execute(array($start->getTimestamp(), $start->modify('+1 year')->getTimestamp()));
+	return array('counts' => $counts, 'schoolYearStart' => $start->format('Y-m-d'), 'schoolYearUploads' => (int)$statement->fetchColumn());
+}
+
+function sendImageSyncFailureReport($failures, $syncType, $recipients, $emailSender, $summary = null) {
 	if (!$recipients) {
 		echo "No MNPS image report recipients configured; report not sent.\n";
 		return false;
@@ -221,11 +248,28 @@ function sendImageSyncFailureReport($failures, $syncType, $recipients, $emailSen
 	$now = new DateTimeImmutable('now', new DateTimeZone('America/Chicago'));
 	$date = $now->format('Y-m-d');
 	$subject = 'MNPS ' . $syncType . ' image synchronization report - ' . $date;
-	$lines = array(
-		'MNPS ' . $syncType . ' image synchronization could not reconcile ' . count($failures) . ' image(s) after two attempts.',
-		'These images remain eligible for a later run.',
-		''
-	);
+	$lines = array('MNPS ' . $syncType . ' image synchronization summary for this run:');
+	if ($summary !== null) {
+		$lines[] = 'Successful CARL update attempts: ' . $summary['successfulUpdates'];
+		$lines[] = 'Unsuccessful CARL update attempts: ' . $summary['failedUpdates'];
+		$lines[] = 'Unsuccessful reconciliation attempts (including lookup and local file issues): ' . $summary['failedAttempts'];
+		$lines[] = 'Images already OK (no upload needed): ' . $summary['unchanged'];
+		$lines[] = 'Images still unsuccessful after retry: ' . count($failures);
+		$lines[] = 'Candidates deferred before processing: ' . $summary['deferredCandidates'];
+		$lines[] = 'Retries deferred: ' . $summary['deferredRetries'];
+		$lines[] = '';
+		$lines[] = 'SQLite image state totals (all stored records, including earlier runs):';
+		$lines[] = 'Success: ' . $summary['database']['counts']['success'];
+		$lines[] = 'Fail: ' . $summary['database']['counts']['fail'];
+		if ($syncType === 'Students') {
+			$lines[] = 'Students with confirmed CARL uploads since ' . $summary['database']['schoolYearStart'] . ': ' . $summary['database']['schoolYearUploads'];
+			$lines[] = 'Only uploads recorded after successful-upload tracking was introduced are counted; earlier uploads are unknown.';
+		}
+	}
+	if ($failures) {
+		$lines[] = '';
+		$lines[] = 'The following images remain eligible for a later run:';
+	}
 	foreach ($failures as $failure) {
 		$lines[] = $failure['patronId'] . ': ' . $failure['error'];
 	}
@@ -301,17 +345,32 @@ function syncPatronImagesLocked($imageDirectory, $filenamePattern, $wsdl, $debug
 	$retryDeadline = $startedAt + max(1, $timeBudget - $reportReserve);
 	$mainFailures = array();
 	$mainCount = 0;
+	$report = array('successfulUpdates' => 0, 'failedUpdates' => 0, 'failedAttempts' => 0);
+	$reportingApiCaller = function ($wsdl, $requestName, $request, $tag, $client) use ($apiCaller, &$report) {
+		if ($requestName !== 'updateImage') {
+			return call_user_func($apiCaller, $wsdl, $requestName, $request, $tag, $client);
+		}
+		$result = null;
+		try {
+			$result = call_user_func($apiCaller, $wsdl, $requestName, $request, $tag, $client);
+			return $result;
+		} finally {
+			$key = is_object($result) && isset($result->success) && $result->success === true ? 'successfulUpdates' : 'failedUpdates';
+			$report[$key]++;
+		}
+	};
 	foreach (array_merge($pendingImages, $previousFailures) as $candidate) {
 		if ($mainCount >= $maxCandidates || microtime(true) >= $mainDeadline) {
 			break;
 		}
 		$mainCount++;
 		$stats['checked']++;
-		$result = processPatronImage($database, $candidate['state'], $candidate['image'], $wsdl, $debugMode, $reportMode, $client, $apiCaller, $imageReader);
+		$result = processPatronImage($database, $candidate['state'], $candidate['image'], $wsdl, $debugMode, $reportMode, $client, $reportingApiCaller, $imageReader);
 		if ($result['success']) {
 			$stats['uploaded'] += $result['uploaded'] ? 1 : 0;
 			$stats['unchanged'] += $result['unchanged'] ? 1 : 0;
 		} else {
+			$report['failedAttempts']++;
 			$mainFailures[] = array('image' => $candidate['image'], 'error' => $result['error']);
 		}
 	}
@@ -327,11 +386,12 @@ function syncPatronImagesLocked($imageDirectory, $filenamePattern, $wsdl, $debug
 		$imageFile['version'] = imageSyncFileVersion($imageFile['path']);
 		$stateLookup->execute(array((string)$imageFile['patronId']));
 		$state = $stateLookup->fetch(PDO::FETCH_ASSOC);
-		$result = processPatronImage($database, $state, $imageFile, $wsdl, $debugMode, $reportMode, $client, $apiCaller, $imageReader);
+		$result = processPatronImage($database, $state, $imageFile, $wsdl, $debugMode, $reportMode, $client, $reportingApiCaller, $imageReader);
 		if ($result['success']) {
 			$stats['uploaded'] += $result['uploaded'] ? 1 : 0;
 			$stats['unchanged'] += $result['unchanged'] ? 1 : 0;
 		} else {
+			$report['failedAttempts']++;
 			$persistentFailures[] = array('patronId' => (string)$imageFile['patronId'], 'error' => $result['error'], 'skipped' => $result['skipped']);
 		}
 	}
@@ -345,11 +405,13 @@ function syncPatronImagesLocked($imageDirectory, $filenamePattern, $wsdl, $debug
 	if ($deferredRetries > 0) {
 		echo 'Image retry pass deferred ' . $deferredRetries . ' item(s) to a later run. They remain queued. ' . "\n";
 	}
-	if ($persistentFailures) {
-		$syncType = $options['syncType'] ?? 'Patron';
-		$emailSender = $options['emailSender'] ?? 'sendEmail';
-		sendImageSyncFailureReport($persistentFailures, $syncType, $options['emailRecipients'] ?? null, $emailSender);
-	}
+	$report['unchanged'] = $stats['unchanged'];
+	$report['deferredCandidates'] = count($pendingImages) + count($previousFailures) - $mainCount;
+	$report['deferredRetries'] = $deferredRetries;
+	$report['database'] = imageSyncDatabaseSummary($database);
+	$syncType = $options['syncType'] ?? 'Patron';
+	$emailSender = $options['emailSender'] ?? 'sendEmail';
+	sendImageSyncFailureReport($persistentFailures, $syncType, $options['emailRecipients'] ?? null, $emailSender, $report);
 
 	return $stats;
 }
