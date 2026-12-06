@@ -1,11 +1,31 @@
 <?php
 
 //////////////////// COMPARE LOCAL PATRON IMAGES AGAINST CARLX ////////////////////
-// SYNTAX: php NashvilleCarlXCheckPatronImage.php --start=190000000 --type=both --mtime='>=2026-12-02'
+// SYNTAX: php NashvilleCarlXCheckPatronImage.php [--start=190000000] [--stop=190999999] [--single=190000001] --type=both --mtime='>=2026-12-02'
+
+function getPatronImageFiles($directory, $start = 0, $stop = null, $single = null) {
+	$imageFiles = [];
+	foreach (new DirectoryIterator($directory) as $fileinfo) {
+		$fileInt = (int)$fileinfo->getBasename('.jpg');
+		if ($fileinfo->isFile() && $fileInt >= $start && ($stop === null || $fileInt <= $stop) && ($single === null || $fileInt === $single)) {
+			$imageFiles[] = new SplFileInfo($fileinfo->getPathname());
+		}
+	}
+	usort($imageFiles, function ($a, $b) {
+		return (int)$a->getBasename('.jpg') <=> (int)$b->getBasename('.jpg');
+	});
+	return $imageFiles;
+}
+
+if (!isset($_SERVER['SCRIPT_FILENAME']) || realpath($_SERVER['SCRIPT_FILENAME']) !== realpath(__FILE__)) {
+	return;
+}
 
 date_default_timezone_set('America/Chicago');
-$options = getopt("",["start:","type:","mtime:","mtime-operator:"]);
+$options = getopt("",["start:","stop:","single:","type:","mtime:","mtime-operator:"]);
 $start = isset($options['start']) ? (int)$options['start'] : 0;
+$stop = isset($options['stop']) ? (int)$options['stop'] : null;
+$single = isset($options['single']) ? (int)$options['single'] : null;
 $type = $options['type'] ?? 'both';
 $mtimeDate = $options['mtime'] ?? null;
 $mtimeOperator = $options['mtime-operator'] ?? null;
@@ -71,31 +91,11 @@ function getImageDataFromResponse($response) {
 $imageFiles = [];
 
 if ($type === 'staff' || $type === 'both') {
-	$staffImageIterator = new DirectoryIterator("../data/images/$staffSubDir");
-	$staffImageFiles = [];
-	foreach ($staffImageIterator as $fileinfo) {
-		$fileInt = (int)$fileinfo->getBasename('.jpg');
-		if ($fileinfo->isFile() && $fileInt >= $start) {
-			$staffImageFiles[] = new SplFileInfo($fileinfo->getPathname());
-		}
-	}
-	usort($staffImageFiles, function ($a, $b) {
-		return (int)$a->getBasename('.jpg') <=> (int)$b->getBasename('.jpg');
-	});
+	$staffImageFiles = getPatronImageFiles("../data/images/$staffSubDir", $start, $stop, $single);
 }
 
 if ($type === 'student' || $type === 'both') {
-	$studentImageIterator = new DirectoryIterator("../data/images/$studentSubDir");
-	$studentImageFiles = [];
-	foreach ($studentImageIterator as $fileinfo) {
-		$fileInt = (int)$fileinfo->getBasename('.jpg');
-		if ($fileinfo->isFile() && $fileInt >= $start) {
-			$studentImageFiles[] = new SplFileInfo($fileinfo->getPathname());
-		}
-	}
-	usort($studentImageFiles, function ($a, $b) {
-		return (int)$a->getBasename('.jpg') <=> (int)$b->getBasename('.jpg');
-	});
+	$studentImageFiles = getPatronImageFiles("../data/images/$studentSubDir", $start, $stop, $single);
 }
 
 if (!empty($staffImageFiles) && !empty($studentImageFiles)) {
