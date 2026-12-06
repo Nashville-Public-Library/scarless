@@ -1,13 +1,53 @@
 <?php
 
 //////////////////// COMPARE LOCAL PATRON IMAGES AGAINST CARLX ////////////////////
-// SYNTAX: php NashvilleCarlXCheckPatronImage.php [--start=190000000] [--stop=190999999] [--single=190000001] --type=both --mtime='>=2026-12-02'
+// SYNTAX: php NashvilleCarlXCheckPatronImage.php [--start=190000000] [--stop=190999999] [--single=190000001] [--list=190000001,190000002] [--file=../data/NashvilleCarlXCheckPatronImage.csv] --type=both --mtime='>=2026-12-02'
+// --file accepts the path above or its basename; use one patron ID per line. Blank lines are ignored.
+// --list and --file combine their IDs; the resulting selection is intersected with --start, --stop, and --single.
 
-function getPatronImageFiles($directory, $start = 0, $stop = null, $single = null) {
+function getPatronIdFilter($list, $file) {
+	if ($list === null && $file === null) {
+		return null;
+	}
+	$ids = [];
+	$values = [];
+	if ($list !== null) {
+		if (!is_string($list) || $list === '') {
+			throw new InvalidArgumentException('--list requires a comma-delimited list of patron IDs.');
+		}
+		$values = explode(',', $list);
+	}
+	if ($file !== null) {
+		$lines = @file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+		if ($lines === false) {
+			throw new InvalidArgumentException('Unable to read patron ID file: ' . $file);
+		}
+		foreach ($lines as $line) {
+			if (trim($line) !== '') {
+				$values[] = $line;
+			}
+		}
+	}
+	foreach ($values as $value) {
+		$value = trim($value);
+		$normalized = ltrim($value, '0');
+		$normalized = $normalized === '' ? '0' : $normalized;
+		$max = (string)PHP_INT_MAX;
+		if (!preg_match('/^\d+$/D', $value) || strlen($normalized) > strlen($max)
+			|| (strlen($normalized) === strlen($max) && strcmp($normalized, $max) > 0)) {
+			throw new InvalidArgumentException('Invalid patron ID: ' . $value);
+		}
+		$ids[(int)$value] = true;
+	}
+	return $ids;
+}
+
+function getPatronImageFiles($directory, $start = 0, $stop = null, $single = null, $patronIds = null) {
 	$imageFiles = [];
 	foreach (new DirectoryIterator($directory) as $fileinfo) {
 		$fileInt = (int)$fileinfo->getBasename('.jpg');
-		if ($fileinfo->isFile() && $fileInt >= $start && ($stop === null || $fileInt <= $stop) && ($single === null || $fileInt === $single)) {
+		if ($fileinfo->isFile() && $fileInt >= $start && ($stop === null || $fileInt <= $stop) && ($single === null || $fileInt === $single)
+			&& ($patronIds === null || isset($patronIds[$fileInt]))) {
 			$imageFiles[] = new SplFileInfo($fileinfo->getPathname());
 		}
 	}
@@ -22,10 +62,31 @@ if (!isset($_SERVER['SCRIPT_FILENAME']) || realpath($_SERVER['SCRIPT_FILENAME'])
 }
 
 date_default_timezone_set('America/Chicago');
-$options = getopt("",["start:","stop:","single:","type:","mtime:","mtime-operator:"]);
+$options = getopt("",["start:","stop:","single:","list:","file:","type:","mtime:","mtime-operator:"]);
 $start = isset($options['start']) ? (int)$options['start'] : 0;
 $stop = isset($options['stop']) ? (int)$options['stop'] : null;
 $single = isset($options['single']) ? (int)$options['single'] : null;
+$patronFile = '../data/NashvilleCarlXCheckPatronImage.csv';
+try {
+	foreach (['list', 'file'] as $option) {
+		foreach ($argv as $argument) {
+			if (($argument === '--' . $option || strpos($argument, '--' . $option . '=') === 0) && !isset($options[$option])) {
+				throw new InvalidArgumentException('--' . $option . ' requires a value.');
+			}
+		}
+	}
+	if (isset($options['file'])) {
+		$fileOption = $options['file'];
+		if (!is_string($fileOption) || ($fileOption !== basename($patronFile) && $fileOption !== $patronFile
+			&& (realpath($fileOption) === false || realpath($fileOption) !== realpath($patronFile)))) {
+			throw new InvalidArgumentException('--file must identify ' . $patronFile . '.');
+		}
+	}
+	$patronIds = getPatronIdFilter($options['list'] ?? null, isset($options['file']) ? $patronFile : null);
+} catch (InvalidArgumentException $exception) {
+	fwrite(STDERR, $exception->getMessage() . "\n");
+	exit(1);
+}
 $type = $options['type'] ?? 'both';
 $mtimeDate = $options['mtime'] ?? null;
 $mtimeOperator = $options['mtime-operator'] ?? null;
@@ -91,11 +152,11 @@ function getImageDataFromResponse($response) {
 $imageFiles = [];
 
 if ($type === 'staff' || $type === 'both') {
-	$staffImageFiles = getPatronImageFiles("../data/images/$staffSubDir", $start, $stop, $single);
+	$staffImageFiles = getPatronImageFiles("../data/images/$staffSubDir", $start, $stop, $single, $patronIds);
 }
 
 if ($type === 'student' || $type === 'both') {
-	$studentImageFiles = getPatronImageFiles("../data/images/$studentSubDir", $start, $stop, $single);
+	$studentImageFiles = getPatronImageFiles("../data/images/$studentSubDir", $start, $stop, $single, $patronIds);
 }
 
 if (!empty($staffImageFiles) && !empty($studentImageFiles)) {
