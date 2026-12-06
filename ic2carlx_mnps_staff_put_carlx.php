@@ -105,6 +105,8 @@ if ($today >= $twentyDay && $today < $stopDate) { // FROM TWENTYDAY UNTIL STOPDA
 //////////////////// CREATE CARLX PATRONS ////////////////////
 
 $all_rows = array();
+$createdPatronIds = array();
+$uncertainCreatedPatronIds = array();
 $fhnd = fopen("../data/ic2carlx_mnps_staff_create.csv", "r");
 if ($fhnd){
 	$header = fgetcsv($fhnd);
@@ -152,6 +154,11 @@ foreach ($all_rows as $patron) {
 	$request->Patron->RegisteredBy		= 'PIK'; // Registered By : Pika Patron Loader
 	$request->Patron->RegistrationDate	= date('c'); // Registration Date, format ISO 8601
 	$result = callAPI($patronApiWsdl, $requestName, $request, $tag, $client);
+	if (is_object($result) && isset($result->success) && $result->success === true) {
+		$createdPatronIds[] = (string)$patron['patronid'];
+	} else {
+		$uncertainCreatedPatronIds[] = (string)$patron['patronid'];
+	}
 
 // SET PIN FOR CREATED PATRON
 // createPatron is not setting PIN as requested. See TLC ticket 452557
@@ -275,6 +282,8 @@ syncPatronImages(
 	'../data/ic2carlx_mnps_staff.db',
 	array(
 		'syncType' => 'Staff',
+		'createdPatronIds' => $createdPatronIds,
+		'uncertainPatronIds' => $uncertainCreatedPatronIds,
 		'emailRecipients' => $configArray['Email Recipients']['NashvilleMNPS'] ?? null
 	)
 );

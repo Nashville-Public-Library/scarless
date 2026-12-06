@@ -136,6 +136,127 @@ function imageSyncFailure(PDO $database, $patronId, $version, $message, $skipped
 	return array('success' => false, 'uploaded' => false, 'unchanged' => false, 'skipped' => $skipped, 'error' => $message);
 }
 
+function imageSyncSanitizeApiValue($value, $key = null) {
+	if ($key !== null && strcasecmp((string)$key, 'ImageData') === 0) {
+		return '[binary ImageData omitted]';
+	}
+	if (is_object($value)) {
+		$sanitized = array();
+		foreach (get_object_vars($value) as $property => $propertyValue) {
+			$sanitized[$property] = imageSyncSanitizeApiValue($propertyValue, $property);
+		}
+		return $sanitized;
+	}
+	if (is_array($value)) {
+		$sanitized = array();
+		foreach ($value as $itemKey => $itemValue) {
+			$sanitized[$itemKey] = imageSyncSanitizeApiValue($itemValue, $itemKey);
+		}
+		return $sanitized;
+	}
+	if (is_string($value)) {
+		$value = preg_replace('/(<[^>]*ImageData\b[^>]*>).*?(<\/[^>]*ImageData\s*>)/si', '$1[binary ImageData omitted]$2', $value);
+		return strlen($value) > 600 ? substr($value, 0, 600) . '...' : $value;
+	}
+	if (is_scalar($value) || $value === null) {
+		return $value;
+	}
+	return '[' . gettype($value) . ']';
+}
+
+function imageSyncApiResponseDetails($result) {
+	$details = array();
+	if (is_object($result)) {
+		if (property_exists($result, 'success')) {
+			$details['success'] = $result->success;
+		}
+		if (property_exists($result, 'response')) {
+			$details['response'] = imageSyncSanitizeApiValue($result->response, 'response');
+		}
+		if (property_exists($result, 'error')) {
+			$details['error'] = imageSyncSanitizeApiValue($result->error, 'error');
+		}
+		if (property_exists($result, 'soapFault')) {
+			$details['soapFault'] = imageSyncSanitizeApiValue($result->soapFault, 'soapFault');
+		}
+	} else {
+		$details['resultType'] = gettype($result);
+	}
+	$json = json_encode($details, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+	return 'getImage SOAP response: ' . ($json === false ? '[unable to encode response details]' : substr($json, 0, 1800));
+}
+
+function imageSyncPatronIdSet($patronIds) {
+	$set = array();
+	if (!is_array($patronIds)) {
+		return $set;
+	}
+	foreach ($patronIds as $patronId) {
+		if (is_scalar($patronId) && (string)$patronId !== '') {
+			$set[(string)$patronId] = true;
+		}
+	}
+	return $set;
+}
+
+function imageSyncPatronSnapshot(PDO $database) {
+	$table = $database->query("SELECT name FROM sqlite_master WHERE type = 'table' AND lower(name) = 'carlx'")->fetchColumn();
+	if ($table === false) {
+		throw new RuntimeException('The required carlx patron snapshot table is missing from the image synchronization database.');
+	}
+	$columns = $database->query('PRAGMA table_info("carlx")')->fetchAll(PDO::FETCH_ASSOC);
+	$patronIdColumn = null;
+	foreach ($columns as $column) {
+		if (strcasecmp($column['name'], 'PatronID') === 0) {
+			$patronIdColumn = $column['name'];
+			break;
+		}
+	}
+	if ($patronIdColumn === null) {
+		throw new RuntimeException('The carlx patron snapshot table does not contain a PatronID column.');
+	}
+	$quotedColumn = '"' . str_replace('"', '""', $patronIdColumn) . '"';
+	$patronIds = array();
+	foreach ($database->query('SELECT ' . $quotedColumn . ' FROM "carlx"') as $row) {
+		if ($row[0] !== null && (string)$row[0] !== '') {
+			$patronIds[(string)$row[0]] = true;
+		}
+	}
+	return $patronIds;
+}
+
+function processUnmatchedPatronImage(PDO $database, $imageDirectory, $imageFile) {
+	$patronId = (string)$imageFile['patronId'];
+	$path = $imageFile['path'];
+	$version = imageSyncFileVersion($path);
+	if ($version === null) {
+		return imageSyncFailure($database, $patronId, null, 'Unable to stat unmatched local image before moving it to Trash.', true);
+	}
+	$trashDirectory = $imageDirectory . DIRECTORY_SEPARATOR . 'Trash';
+	if (!is_dir($trashDirectory) && !@mkdir($trashDirectory, 0775) && !is_dir($trashDirectory)) {
+		return imageSyncFailure($database, $patronId, $version, 'Unable to create the image Trash directory.');
+	}
+	$basename = basename($path);
+	$extension = pathinfo($basename, PATHINFO_EXTENSION);
+	$filename = pathinfo($basename, PATHINFO_FILENAME);
+	$target = $trashDirectory . DIRECTORY_SEPARATOR . $basename;
+	$suffix = 1;
+	while (file_exists($target) || is_link($target)) {
+		$targetName = $filename . '.' . $suffix . ($extension === '' ? '' : '.' . $extension);
+		$target = $trashDirectory . DIRECTORY_SEPARATOR . $targetName;
+		$suffix++;
+	}
+	if (!@rename($path, $target)) {
+		$lastError = error_get_last();
+		$message = 'Unable to move unmatched image to Trash.';
+		if (is_array($lastError) && isset($lastError['message'])) {
+			$message .= ' ' . $lastError['message'];
+		}
+		return imageSyncFailure($database, $patronId, $version, $message);
+	}
+	return array('success' => true, 'uploaded' => false, 'unchanged' => false, 'skipped' => false, 'trashed' => true, 'error' => null);
+}
+
 function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode, $reportMode, $client, $apiCaller, $imageReader) {
 	$patronId = (string)$imageFile['patronId'];
 	$imageFilePath = $imageFile['path'];
@@ -177,13 +298,13 @@ function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode
 	if (!$state || empty($state['success_sha256'])) {
 		$result = callImageSyncCallback($apiCaller, array($wsdl, 'getImage', $request, $patronId . ' : getImage', $client));
 		if (!is_object($result) || !isset($result->success) || $result->success !== true || !isset($result->response) || !is_object($result->response)) {
-			return imageSyncFailure($database, $patronId, $version, 'CARL image lookup failed or returned an ambiguous response.');
+			return imageSyncFailure($database, $patronId, $version, 'CARL image lookup failed or returned an ambiguous response. ' . imageSyncApiResponseDetails($result));
 		}
 
 		$carlImageData = null;
 		if (property_exists($result->response, 'ImageData') && $result->response->ImageData !== null) {
 			if (!is_string($result->response->ImageData)) {
-				return imageSyncFailure($database, $patronId, $version, 'CARL returned an invalid image response.');
+				return imageSyncFailure($database, $patronId, $version, 'CARL returned an invalid image response. ' . imageSyncApiResponseDetails($result));
 			}
 			$carlImageData = $result->response->ImageData;
 		}
@@ -254,6 +375,8 @@ function sendImageSyncFailureReport($failures, $syncType, $recipients, $emailSen
 		$lines[] = 'Unsuccessful CARL update attempts: ' . $summary['failedUpdates'];
 		$lines[] = 'Unsuccessful reconciliation attempts (including lookup and local file issues): ' . $summary['failedAttempts'];
 		$lines[] = 'Images already OK (no upload needed): ' . $summary['unchanged'];
+		$lines[] = 'Images moved to Trash: ' . $summary['trashed'];
+		$lines[] = 'Trash move failures still unresolved: ' . $summary['trashFailures'];
 		$lines[] = 'Images still unsuccessful after retry: ' . count($failures);
 		$lines[] = 'Candidates deferred before processing: ' . $summary['deferredCandidates'];
 		$lines[] = 'Retries deferred: ' . $summary['deferredRetries'];
@@ -298,6 +421,9 @@ function syncPatronImagesLocked($imageDirectory, $filenamePattern, $wsdl, $debug
 		throw new RuntimeException('Image directory not found: ' . $imageDirectory);
 	}
 	$database = openImageSyncDatabase($databasePath);
+	$patronSnapshot = imageSyncPatronSnapshot($database);
+	$createdPatronIds = imageSyncPatronIdSet($options['createdPatronIds'] ?? array());
+	$uncertainPatronIds = imageSyncPatronIdSet($options['uncertainPatronIds'] ?? array());
 	$stateLookup = $database->prepare('SELECT success_mtime, success_size, success_sha256, result FROM image_sync WHERE patron_id = ?');
 	$startedAt = microtime(true);
 
@@ -320,16 +446,21 @@ function syncPatronImagesLocked($imageDirectory, $filenamePattern, $wsdl, $debug
 	$pendingImages = array();
 	$previousFailures = array();
 	foreach ($imageFiles as $imageFile) {
-		$stateLookup->execute(array((string)$imageFile['patronId']));
+		$patronId = (string)$imageFile['patronId'];
+		$stateLookup->execute(array($patronId));
 		$state = $stateLookup->fetch(PDO::FETCH_ASSOC);
 		$version = $imageFile['version'];
+		$isUnmatchedPatron = !isset($patronSnapshot[$patronId])
+			&& !isset($createdPatronIds[$patronId])
+			&& !isset($uncertainPatronIds[$patronId]);
 		if ($state && $state['result'] === 'success' && $version !== null
+			&& !$isUnmatchedPatron
 			&& (int)$state['success_mtime'] === $version['mtime']
 			&& (int)$state['success_size'] === $version['size']) {
 			$stats['unchanged']++;
 			continue;
 		}
-		$candidate = array('image' => $imageFile, 'state' => $state);
+		$candidate = array('image' => $imageFile, 'state' => $state, 'trash' => $isUnmatchedPatron);
 		if ($state && $state['result'] === 'fail') {
 			$previousFailures[] = $candidate;
 		} else {
@@ -345,7 +476,7 @@ function syncPatronImagesLocked($imageDirectory, $filenamePattern, $wsdl, $debug
 	$retryDeadline = $startedAt + max(1, $timeBudget - $reportReserve);
 	$mainFailures = array();
 	$mainCount = 0;
-	$report = array('successfulUpdates' => 0, 'failedUpdates' => 0, 'failedAttempts' => 0);
+	$report = array('successfulUpdates' => 0, 'failedUpdates' => 0, 'failedAttempts' => 0, 'trashed' => 0);
 	$reportingApiCaller = function ($wsdl, $requestName, $request, $tag, $client) use ($apiCaller, &$report) {
 		if ($requestName !== 'updateImage') {
 			return call_user_func($apiCaller, $wsdl, $requestName, $request, $tag, $client);
@@ -365,13 +496,16 @@ function syncPatronImagesLocked($imageDirectory, $filenamePattern, $wsdl, $debug
 		}
 		$mainCount++;
 		$stats['checked']++;
-		$result = processPatronImage($database, $candidate['state'], $candidate['image'], $wsdl, $debugMode, $reportMode, $client, $reportingApiCaller, $imageReader);
+		$result = $candidate['trash']
+			? processUnmatchedPatronImage($database, $imageDirectory, $candidate['image'])
+			: processPatronImage($database, $candidate['state'], $candidate['image'], $wsdl, $debugMode, $reportMode, $client, $reportingApiCaller, $imageReader);
 		if ($result['success']) {
 			$stats['uploaded'] += $result['uploaded'] ? 1 : 0;
 			$stats['unchanged'] += $result['unchanged'] ? 1 : 0;
+			$report['trashed'] += !empty($result['trashed']) ? 1 : 0;
 		} else {
 			$report['failedAttempts']++;
-			$mainFailures[] = array('image' => $candidate['image'], 'error' => $result['error']);
+			$mainFailures[] = array('image' => $candidate['image'], 'error' => $result['error'], 'trash' => $candidate['trash']);
 		}
 	}
 
@@ -384,15 +518,20 @@ function syncPatronImagesLocked($imageDirectory, $filenamePattern, $wsdl, $debug
 		}
 		$imageFile = $failure['image'];
 		$imageFile['version'] = imageSyncFileVersion($imageFile['path']);
-		$stateLookup->execute(array((string)$imageFile['patronId']));
-		$state = $stateLookup->fetch(PDO::FETCH_ASSOC);
-		$result = processPatronImage($database, $state, $imageFile, $wsdl, $debugMode, $reportMode, $client, $reportingApiCaller, $imageReader);
+		if ($failure['trash']) {
+			$result = processUnmatchedPatronImage($database, $imageDirectory, $imageFile);
+		} else {
+			$stateLookup->execute(array((string)$imageFile['patronId']));
+			$state = $stateLookup->fetch(PDO::FETCH_ASSOC);
+			$result = processPatronImage($database, $state, $imageFile, $wsdl, $debugMode, $reportMode, $client, $reportingApiCaller, $imageReader);
+		}
 		if ($result['success']) {
 			$stats['uploaded'] += $result['uploaded'] ? 1 : 0;
 			$stats['unchanged'] += $result['unchanged'] ? 1 : 0;
+			$report['trashed'] += !empty($result['trashed']) ? 1 : 0;
 		} else {
 			$report['failedAttempts']++;
-			$persistentFailures[] = array('patronId' => (string)$imageFile['patronId'], 'error' => $result['error'], 'skipped' => $result['skipped']);
+			$persistentFailures[] = array('patronId' => (string)$imageFile['patronId'], 'error' => $result['error'], 'skipped' => $result['skipped'], 'trash' => $failure['trash']);
 		}
 	}
 
@@ -408,6 +547,7 @@ function syncPatronImagesLocked($imageDirectory, $filenamePattern, $wsdl, $debug
 	$report['unchanged'] = $stats['unchanged'];
 	$report['deferredCandidates'] = count($pendingImages) + count($previousFailures) - $mainCount;
 	$report['deferredRetries'] = $deferredRetries;
+	$report['trashFailures'] = count(array_filter($persistentFailures, function ($failure) { return !empty($failure['trash']); }));
 	$report['database'] = imageSyncDatabaseSummary($database);
 	$syncType = $options['syncType'] ?? 'Patron';
 	$emailSender = $options['emailSender'] ?? 'sendEmail';

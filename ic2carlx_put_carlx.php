@@ -32,6 +32,8 @@ function callAPI($wsdl, $requestName, $request, $tag, $client = null) {
 	$result = new stdClass();
 	$result->response = "";
 	while (!$connectionPassed && $numTries < 2) {
+		unset($result->success, $result->error, $result->soapFault);
+		$result->response = "";
 		try {
 			if (($client ?? null) === null) { // client is either not set or is null
 				$client = new SOAPClient($wsdl, array('connection_timeout' => 1, 'features' => SOAP_WAIT_ONE_WAY_CALLS, 'trace' => 1));
@@ -41,22 +43,50 @@ function callAPI($wsdl, $requestName, $request, $tag, $client = null) {
 			$connectionPassed = true;
 			if (is_null($result->response)) {$result->response = $client->__getLastResponse();}
 			if (!empty($result->response)) {
+				$result->success = false;
+				$statusMessages = array();
 				if (gettype($result->response) == 'object') {
-					$ShortMessage[0] = $result->response->ResponseStatuses->ResponseStatus->ShortMessage;
-					$result->success = $ShortMessage[0] == 'Successful operation';
+					$responseStatuses = isset($result->response->ResponseStatuses->ResponseStatus) ? $result->response->ResponseStatuses->ResponseStatus : array();
+					if (!is_array($responseStatuses)) {
+						$responseStatuses = array($responseStatuses);
+					}
+					$result->success = count($responseStatuses) > 0;
+					foreach ($responseStatuses as $responseStatus) {
+						$shortMessage = is_object($responseStatus) && isset($responseStatus->ShortMessage) ? (string)$responseStatus->ShortMessage : '';
+						if ($shortMessage !== 'Successful operation') {
+							$result->success = false;
+							$longMessage = is_object($responseStatus) && isset($responseStatus->LongMessage) ? (string)$responseStatus->LongMessage : '';
+							$statusMessages[] = trim($longMessage . ' ' . $shortMessage);
+						}
+					}
 				} else if (gettype($result->response) == 'string') {
-					$result->success = stripos($result->response, '<ns2:ShortMessage>Successful operation</ns2:ShortMessage>') !== false;
-					preg_match('/<ns2:LongMessage>(.+?)<\/ns2:LongMessage>/', $result->response, $longMessages);
-					preg_match('/<ns2:ShortMessage>(.+?)<\/ns2:ShortMessage>/', $result->response, $shortMessages);
+					preg_match_all('/<(?:[A-Za-z0-9_.-]+:)?ShortMessage\b[^>]*>(.*?)<\/(?:[A-Za-z0-9_.-]+:)?ShortMessage\s*>/is', $result->response, $shortMessages);
+					preg_match_all('/<(?:[A-Za-z0-9_.-]+:)?LongMessage\b[^>]*>(.*?)<\/(?:[A-Za-z0-9_.-]+:)?LongMessage\s*>/is', $result->response, $longMessages);
+					$result->success = !empty($shortMessages[1]);
+					foreach ($shortMessages[1] as $index => $shortMessage) {
+						if (trim(strip_tags($shortMessage)) !== 'Successful operation') {
+							$result->success = false;
+							$longMessage = isset($longMessages[1][$index]) ? strip_tags($longMessages[1][$index]) : '';
+							$statusMessages[] = trim($longMessage . ' ' . strip_tags($shortMessage));
+						}
+					}
 				}
 				if(!$result->success) {
-					$result->error = "ERROR: " . $tag . " : " . (isset($longMessages[1]) ? ' : ' . $longMessages[1] : (isset($shortMessages[0]) ? ' : ' . $shortMessages[0] : ''));
+					$result->error = "ERROR: " . $tag . " : " . implode(' | ', $statusMessages);
 				}
 			} else {
 				$result->error = "ERROR: " . $tag . " : No SOAP response from API.";
 			}
 		} catch (SoapFault $e) {
-			if ($numTries == 2) { $result->error = "EXCEPTION: " . $tag . " : " . $e->getMessage(); }
+			$result->success = false;
+			if ($numTries >= 1) {
+				$result->error = "EXCEPTION: " . $tag . " : " . $e->getMessage();
+				$result->soapFault = array(
+					'faultcode' => $e->faultcode,
+					'faultstring' => $e->faultstring,
+					'detail' => $e->detail
+				);
+			}
 		} finally {
 			unset($client); // Ensure the SOAP client is unset to free resources
 		}

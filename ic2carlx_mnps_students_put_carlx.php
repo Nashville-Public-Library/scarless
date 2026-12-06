@@ -147,6 +147,8 @@ if (!$promisingScholars && $today >= $twentyDay && $today < $stopDate) { // FROM
 
 //////////////////// CREATE CARLX PATRONS ////////////////////
 $all_rows = array();
+$createdPatronIds = array();
+$uncertainCreatedPatronIds = array();
 
 $client = new SOAPClient($patronApiWsdl, array('connection_timeout' => 1, 'features' => SOAP_WAIT_ONE_WAY_CALLS, 'trace' => 1));
 foreach (getRecords('../data/ic2carlx_mnps_students_create.csv') as $patron) {
@@ -218,6 +220,11 @@ foreach (getRecords('../data/ic2carlx_mnps_students_create.csv') as $patron) {
 	$request->Patron->RegisteredBy						= 'PIK'; // Registered By : Pika Patron Loader
 	$request->Patron->RegistrationDate					= date('c'); // Registration Date, format ISO 8601
 	$result = callAPI($patronApiWsdl, $requestName, $request, $tag, $client);
+	if (is_object($result) && isset($result->success) && $result->success === true) {
+		$createdPatronIds[] = (string)$patron['PatronID'];
+	} else {
+		$uncertainCreatedPatronIds[] = (string)$patron['PatronID'];
+	}
 // SET PIN FOR CREATED PATRON
 // createPatron is not setting PIN as requested. See TLC ticket 452557
 // Therefore we use updatePatron to set PIN
@@ -403,6 +410,8 @@ syncPatronImages(
 	'../data/ic2carlx_mnps_students.db',
 	array(
 		'syncType' => 'Students',
+		'createdPatronIds' => $createdPatronIds,
+		'uncertainPatronIds' => $uncertainCreatedPatronIds,
 		'emailRecipients' => $configArray['Email Recipients']['NashvilleMNPS'] ?? null
 	)
 );
