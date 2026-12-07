@@ -4,6 +4,10 @@
 // SYNTAX: php NashvilleCarlXCheckPatronImage.php [--start=190000000] [--stop=190999999] [--single=190000001] [--list=190000001,190000002] [--file=../data/NashvilleCarlXCheckPatronImage.csv] --type=both --mtime='>=2026-12-02'
 // --file accepts the path above or its basename; use one patron ID per line. Blank lines are ignored.
 // --list and --file combine their IDs; the resulting selection is intersected with --start, --stop, and --single.
+// By default all matching local images are checked against CARL, even when their saved image_sync state is current.
+// Results are written to the same staff/student databases used by ic2carlx_mnps; do not overlap its image sync.
+
+require_once __DIR__ . '/ic2carlx_mnps_image_sync.php';
 
 function getPatronIdFilter($list, $file) {
 	if ($list === null && $file === null) {
@@ -149,68 +153,43 @@ function getImageDataFromResponse($response) {
 	}
 }
 
-$imageFiles = [];
+$imageChecks = [];
 
 if ($type === 'staff' || $type === 'both') {
-	$staffImageFiles = getPatronImageFiles("../data/images/$staffSubDir", $start, $stop, $single, $patronIds);
+	$imageChecks['staff'] = array(
+		'files' => getPatronImageFiles("../data/images/$staffSubDir", $start, $stop, $single, $patronIds),
+		'pattern' => '/^(\d{6,7})\.jpg$/Di',
+		'databasePath' => '../data/ic2carlx_mnps_staff.db'
+	);
 }
 
 if ($type === 'student' || $type === 'both') {
-	$studentImageFiles = getPatronImageFiles("../data/images/$studentSubDir", $start, $stop, $single, $patronIds);
-}
-
-if (!empty($staffImageFiles) && !empty($studentImageFiles)) {
-	$imageFiles = array_merge($staffImageFiles, $studentImageFiles);
-} elseif (!empty($staffImageFiles)) {
-	$imageFiles = $staffImageFiles;
-} elseif (!empty($studentImageFiles)) {
-	$imageFiles = $studentImageFiles;
+	$imageChecks['student'] = array(
+		'files' => getPatronImageFiles("../data/images/$studentSubDir", $start, $stop, $single, $patronIds),
+		'pattern' => '/^(190\d{6})\.jpg$/Di',
+		'databasePath' => '../data/ic2carlx_mnps_students.db'
+	);
 }
 
 $client = new SOAPClient($patronApiWsdl, array('connection_timeout' => 1, 'features' => SOAP_WAIT_ONE_WAY_CALLS, 'trace' => 1));
-foreach ($imageFiles as $fileInfo) {
-	$file = $fileInfo->getFilename();
-	$imageFilePath = $fileInfo->getPathname();
-	$mtime = $fileInfo->getMTime();
-	if ($mtimeDate !== null) {
-		$comparison = strcmp(date('Y-m-d', $mtime), $mtimeDate);
-		$matchesMtime = ($mtimeOperator === '<' && $comparison < 0)
-			|| ($mtimeOperator === '>' && $comparison > 0)
-			|| ($mtimeOperator === '=' && $comparison === 0)
-			|| ($mtimeOperator === '<=' && $comparison <= 0)
-			|| ($mtimeOperator === '>=' && $comparison >= 0);
-		if (!$matchesMtime) {
-			continue;
-		}
-	}
-	$matches = [];
-	if ($fileInfo->isFile() && preg_match('/^(190\d{6}|\d{6,7}).jpg$/i', $file, $matches) === 1) {
-		$imageBin = file_get_contents($imageFilePath);
-		$imageHex = bin2hex($imageBin);
-		$requestName = 'getImage';
-		$tag = $matches[1] . ' : ' . $requestName;
-		$request = new stdClass();
-		$request->Modifiers = new stdClass();
-		$request->Modifiers->DebugMode = $patronApiDebugMode;
-		$request->Modifiers->ReportMode = $patronApiReportMode;
-		$request->SearchType = 'Patron ID';
-		$request->SearchID = $matches[1]; // Patron ID
-		$request->ImageType = 'Profile'; // Patron Profile Picture vs. Signature
-		$result = callAPI($patronApiWsdl, $requestName, $request, $tag, $client);
-		$imageCarl = '';
-		if ($result) {
-			$imageCarl = getImageDataFromResponse($result);
-		}
 
-		if ($imageBin !== $imageCarl) {
-			echo "Local does not match CarlX: $imageFilePath\n";
-			$requestName = 'updateImage';
-			$tag = $matches[1] . ' : ' . $requestName;
-			$imageData = file_get_contents($imageFilePath);
-			$request->ImageData = $imageData;
-			$result = callAPI($patronApiWsdl, $requestName, $request, $tag, $client);
+foreach ($imageChecks as $imageType => $imageCheck) {
+	$selectedFiles = array();
+	foreach ($imageCheck['files'] as $fileInfo) {
+		if ($mtimeDate !== null) {
+			$comparison = strcmp(date('Y-m-d', $fileInfo->getMTime()), $mtimeDate);
+			$matchesMtime = ($mtimeOperator === '<' && $comparison < 0)
+				|| ($mtimeOperator === '>' && $comparison > 0)
+				|| ($mtimeOperator === '=' && $comparison === 0)
+				|| ($mtimeOperator === '<=' && $comparison <= 0)
+				|| ($mtimeOperator === '>=' && $comparison >= 0);
+			if (!$matchesMtime) {
+				continue;
+			}
 		}
+		$selectedFiles[] = $fileInfo;
 	}
+	checkPatronImageFiles($selectedFiles, $imageCheck['pattern'], $patronApiWsdl, $patronApiDebugMode, $patronApiReportMode, $client, 'callAPI', 'file_get_contents', $imageCheck['databasePath']);
 }
 
 ?>

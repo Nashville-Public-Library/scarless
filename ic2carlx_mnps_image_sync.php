@@ -186,6 +186,29 @@ function imageSyncApiResponseDetails($result) {
 	return 'getImage SOAP response: ' . ($json === false ? '[unable to encode response details]' : substr($json, 0, 1800));
 }
 
+function imageSyncIsMissingImageResponse($result) {
+	if (!is_object($result) || !isset($result->response) || !is_object($result->response)) {
+		return false;
+	}
+	if ((property_exists($result, 'soapFault') && $result->soapFault !== null)
+		|| !isset($result->response->ResponseStatuses) || !is_object($result->response->ResponseStatuses)
+		|| !property_exists($result->response->ResponseStatuses, 'ResponseStatus')) {
+		return false;
+	}
+
+	$responseStatuses = $result->response->ResponseStatuses->ResponseStatus;
+	if (!is_array($responseStatuses)) {
+		$responseStatuses = array($responseStatuses);
+	}
+	foreach ($responseStatuses as $status) {
+		if (is_object($status) && isset($status->Code) && is_scalar($status->Code)
+			&& (string)$status->Code === '60') {
+			return true;
+		}
+	}
+	return false;
+}
+
 function imageSyncPatronIdSet($patronIds) {
 	$set = array();
 	if (!is_array($patronIds)) {
@@ -257,14 +280,14 @@ function processUnmatchedPatronImage(PDO $database, $imageDirectory, $imageFile)
 	return array('success' => true, 'uploaded' => false, 'unchanged' => false, 'skipped' => false, 'trashed' => true, 'error' => null);
 }
 
-function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode, $reportMode, $client, $apiCaller, $imageReader) {
+function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode, $reportMode, $client, $apiCaller, $imageReader, $forceCheck = false) {
 	$patronId = (string)$imageFile['patronId'];
 	$imageFilePath = $imageFile['path'];
 	$version = $imageFile['version'];
 	if ($version === null) {
 		return imageSyncFailure($database, $patronId, null, 'Unable to stat local image.', true);
 	}
-	if ($state && $state['result'] === 'success'
+	if (!$forceCheck && $state && $state['result'] === 'success'
 		&& (int)$state['success_mtime'] === $version['mtime']
 		&& (int)$state['success_size'] === $version['size']) {
 		return array('success' => true, 'uploaded' => false, 'unchanged' => true, 'skipped' => false, 'error' => null);
@@ -283,7 +306,7 @@ function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode
 	}
 
 	$imageHash = hash('sha256', $imageData);
-	if ($state && !empty($state['success_sha256']) && hash_equals($state['success_sha256'], $imageHash)) {
+	if (!$forceCheck && $state && !empty($state['success_sha256']) && hash_equals($state['success_sha256'], $imageHash)) {
 		$success = commitImageSyncSuccess($database, $patronId, $imageFilePath, $readVersion, $imageHash);
 		return array('success' => $success, 'uploaded' => false, 'unchanged' => $success, 'skipped' => false, 'error' => $success ? null : 'Local image changed during CARL processing.');
 	}
@@ -295,9 +318,10 @@ function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode
 	$request->SearchType = 'Patron ID';
 	$request->SearchID = $patronId;
 	$request->ImageType = 'Profile';
-	if (!$state || empty($state['success_sha256'])) {
+	if ($forceCheck || !$state || empty($state['success_sha256'])) {
 		$result = callImageSyncCallback($apiCaller, array($wsdl, 'getImage', $request, $patronId . ' : getImage', $client));
-		if (!is_object($result) || !isset($result->success) || $result->success !== true || !isset($result->response) || !is_object($result->response)) {
+		$missingImage = imageSyncIsMissingImageResponse($result);
+		if ((!is_object($result) || !isset($result->success) || $result->success !== true || !isset($result->response) || !is_object($result->response)) && !$missingImage) {
 			return imageSyncFailure($database, $patronId, $version, 'CARL image lookup failed or returned an ambiguous response. ' . imageSyncApiResponseDetails($result));
 		}
 
@@ -325,6 +349,42 @@ function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode
 
 	$success = commitImageSyncSuccess($database, $patronId, $imageFilePath, $readVersion, $imageHash, true);
 	return array('success' => $success, 'uploaded' => $success, 'unchanged' => false, 'skipped' => false, 'error' => $success ? null : 'Local image changed during CARL processing.');
+}
+
+function checkPatronImageFiles($imageFiles, $filenamePattern, $wsdl, $debugMode, $reportMode, $client, $apiCaller = 'callAPI', $imageReader = 'file_get_contents', $databasePath = null) {
+	$lockHandle = acquireImageSyncLock($databasePath);
+	try {
+		$database = openImageSyncDatabase($databasePath);
+		$stateLookup = $database->prepare('SELECT success_mtime, success_size, success_sha256, result FROM image_sync WHERE patron_id = ?');
+		$stats = array('checked' => 0, 'unchanged' => 0, 'uploaded' => 0, 'failed' => 0, 'skipped' => 0);
+		foreach ($imageFiles as $fileInfo) {
+			$matches = array();
+			if (!$fileInfo instanceof SplFileInfo || !$fileInfo->isFile()
+				|| preg_match($filenamePattern, $fileInfo->getFilename(), $matches) !== 1) {
+				continue;
+			}
+			$patronId = (string)$matches[1];
+			$imageFile = array('path' => $fileInfo->getPathname(), 'patronId' => $patronId, 'version' => imageSyncFileVersion($fileInfo->getPathname()));
+			$stateLookup->execute(array($patronId));
+			$state = $stateLookup->fetch(PDO::FETCH_ASSOC);
+			$stats['checked']++;
+			$result = processPatronImage($database, $state, $imageFile, $wsdl, $debugMode, $reportMode, $client, $apiCaller, $imageReader, true);
+			if ($result['success']) {
+				$stats['uploaded'] += $result['uploaded'] ? 1 : 0;
+				$stats['unchanged'] += $result['unchanged'] ? 1 : 0;
+			} else {
+				$stats['failed']++;
+				$stats['skipped'] += $result['skipped'] ? 1 : 0;
+				echo 'Image check failed for patron ' . $patronId . ': ' . $result['error'] . "\n";
+			}
+		}
+		echo 'Manual image check: ' . $stats['checked'] . ' checked, ' . $stats['unchanged'] . ' already matching, '
+			. $stats['uploaded'] . ' uploaded, ' . $stats['failed'] . ' failed.' . "\n";
+		return $stats;
+	} finally {
+		flock($lockHandle, LOCK_UN);
+		fclose($lockHandle);
+	}
 }
 
 function imageSyncOption($options, $key, $environmentName, $defaultValue) {
