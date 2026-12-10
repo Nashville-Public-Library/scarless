@@ -306,7 +306,7 @@ function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode
 	}
 
 	$imageHash = hash('sha256', $imageData);
-	if (!$forceCheck && $state && !empty($state['success_sha256']) && hash_equals($state['success_sha256'], $imageHash)) {
+	if (!$forceCheck && $state && $state['result'] === 'success' && !empty($state['success_sha256']) && hash_equals($state['success_sha256'], $imageHash)) {
 		$success = commitImageSyncSuccess($database, $patronId, $imageFilePath, $readVersion, $imageHash);
 		return array('success' => $success, 'uploaded' => false, 'unchanged' => $success, 'skipped' => false, 'error' => $success ? null : 'Local image changed during CARL processing.');
 	}
@@ -318,7 +318,7 @@ function processPatronImage(PDO $database, $state, $imageFile, $wsdl, $debugMode
 	$request->SearchType = 'Patron ID';
 	$request->SearchID = $patronId;
 	$request->ImageType = 'Profile';
-	if ($forceCheck || !$state || empty($state['success_sha256'])) {
+	if ($forceCheck || !$state || $state['result'] !== 'success' || empty($state['success_sha256'])) {
 		$result = callImageSyncCallback($apiCaller, array($wsdl, 'getImage', $request, $patronId . ' : getImage', $client));
 		$missingImage = imageSyncIsMissingImageResponse($result);
 		if ((!is_object($result) || !isset($result->success) || $result->success !== true || !isset($result->response) || !is_object($result->response)) && !$missingImage) {
